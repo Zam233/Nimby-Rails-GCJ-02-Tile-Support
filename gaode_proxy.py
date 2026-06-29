@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-NIMBY Rails -- GCJ-02 to WGS84 Tile Proxy
-==========================================
+NIMBY Rails -- WGS84 / GCJ-02 Tile Proxy
+=========================================
+
+Maps WGS84 tile requests to the corresponding GCJ-02 source tiles
+and re-aligns them to the WGS84 output grid at the pixel level.
 
 Multithreaded, with intelligent prefetching.
 
 Architecture:
   - ThreadingHTTPServer handles concurrent requests
-  - On each tile request, background threads pre-fetch + pre-warp
-    neighboring tiles (adjacent x/y, parent/child zooms)
-  - In-memory LRU cache with thread-safe access
-  - Pixel-level affine shift corrects GCJ-02 at ALL zoom levels
+  - On each tile request, background threads pre-fetch neighboring
+    tiles (adjacent x/y, parent/child zooms)
+  - In-memory LRU cache + SQLite persistence
+  - Pixel-level affine alignment between coordinate systems
 """
 
 from __future__ import annotations
@@ -132,11 +135,12 @@ def _load_rgba(data: bytes | None) -> Image.Image | None:
         return None
 
 
-def _fetch_tile_for_correction(cache, source, z, x, y):
-    """Get raw tile data for GCJ-02 correction, return RGBA Image or None.
+def _fetch_raw_tile_cached(cache, source, z, x, y):
+    """Return raw tile as RGBA Image, checking cache then upstream.
 
-    Checks the raw cache first, then the corrected cache (slightly shifted
-    content is fine for neighbour padding), then fetches from upstream.
+    Checks the raw tile cache first, then the aligned tile cache
+    (content already re-aligned, but close enough for neighbour
+    purposes), then fetches from the upstream source.
     """
     n = 1 << z
     if not (0 <= x < n and 0 <= y < n):
@@ -162,8 +166,12 @@ def _fetch_tile_for_correction(cache, source, z, x, y):
 
 @functools.lru_cache(maxsize=16384)
 def _tile_gcj_center(z: int, x: int, y: int):
-    """Return (gcj_tx, gcj_ty) — tile-coords of the GCJ-02 point that
-    corresponds to the WGS84 centre of tile (z, x, y)."""
+    """Map WGS84 tile centre → its GCJ-02 tile coordinates.
+
+    Returns (gcj_tx, gcj_ty) — the floating-point tile index in the
+    GCJ-02 source that covers the same geographic point as the
+    WGS84 tile (z, x, y) centre.
+    """
     wgs_lon, wgs_lat = tile_center_lonlat(z, x, y)
     gcj_lon, gcj_lat = wgs84_to_gcj02(wgs_lon, wgs_lat)
     return lonlat_to_tile_float(gcj_lon, gcj_lat, z)
@@ -193,13 +201,13 @@ def _stitch_and_shift(source_tiles: dict, S: int,
     )
 
 
-def _correct_and_cache(cache, source, z: int, x: int, y: int,
-                       center_tx: int, center_ty: int,
-                       rdx: float, rdy: float):
-    """Background job: 3×3 correct tile (z, x, y) → cache the result.
+def _background_align(cache, source, z: int, x: int, y: int,
+                      center_tx: int, center_ty: int,
+                      rdx: float, rdy: float):
+    """Background job: fetch 3×3 GCJ-02 tiles, align to WGS84 grid, cache.
 
     Called when a cold-start request returned a raw tile and needs the
-    corrected version computed asynchronously.
+    aligned version computed asynchronously.
     """
     try:
         S = TILE_SIZE
@@ -210,7 +218,7 @@ def _correct_and_cache(cache, source, z: int, x: int, y: int,
         def _fetch(nx, ny):
             tx, ty = center_tx + nx, center_ty + ny
             if 0 <= tx < n and 0 <= ty < n:
-                img = _fetch_tile_for_correction(cache, source, z, tx, ty)
+                img = _fetch_raw_tile_cached(cache, source, z, tx, ty)
                 if img is not None:
                     with lock:
                         tiles[(nx, ny)] = img
@@ -235,19 +243,23 @@ def _correct_and_cache(cache, source, z: int, x: int, y: int,
         pass  # background task — best effort
 
 
-def correct_tile_data(cache, source, z: int, x: int, y: int) -> bytes | None:
-    """GCJ-02 → WGS84 correction.
+def tile_for_wgs84(cache, source, z: int, x: int, y: int) -> bytes | None:
+    """Align GCJ-02 source tiles to the WGS84 tile grid.
 
-    **Key optimisation**: instead of centering the fetch grid on the
-    requested tile (x, y) and applying a large shift, we first compute
-    the GCJ-02 tile coordinate of the WGS84 tile centre and centre the
-    grid there.  The *residual* shift is at most ±128 px, so a 3×3
-    grid (256 px margin) is always sufficient — no dynamic sizing.
+    How it works:
+      1. Map the WGS84 tile centre (z, x, y) to its GCJ-02 equivalent
+         floating-point tile coordinate (gcj_tx, gcj_ty).
+      2. Centre the fetch grid on the integer GCJ-02 tile that contains
+         that point, so the *residual* offset is always ≤ 128 px.
+      3. Fetch the minimum set of GCJ-02 tiles (4 tiles — centre + three
+         directional neighbours) that the BILINEAR sampler will touch.
+      4. Stitch them onto a 768 px canvas and apply an affine shift
+         for the residual offset, aligning the content to the WGS84 grid.
 
-    **Cold-start path**: when the centre GCJ-02 tile is not yet cached,
-    return the raw tile immediately (≪ 1 s) and spawn a background
-    thread to compute + cache the corrected version.  Subsequent
-    requests for the same tile hit the corrected cache.
+    **Cold-start path**: when the centre GCJ-02 tile is not cached at
+    all, return the raw tile immediately (≪ 1 s) and spawn a background
+    thread to do the full 3×3 alignment.  The aligned version is cached
+    and served on the next request.
     """
     gcj_tx, gcj_ty = _tile_gcj_center(z, x, y)
 
@@ -292,7 +304,7 @@ def correct_tile_data(cache, source, z: int, x: int, y: int) -> bytes | None:
     lock = threading.Lock()
 
     def _fetch_one(tx: int, ty: int, nx: int, ny: int):
-        img = _fetch_tile_for_correction(cache, source, z, tx, ty)
+        img = _fetch_raw_tile_cached(cache, source, z, tx, ty)
         if img is not None:
             with lock:
                 tiles[(nx, ny)] = img
@@ -316,7 +328,7 @@ def correct_tile_data(cache, source, z: int, x: int, y: int) -> bytes | None:
             if raw:
                 cache.put(raw_key, raw)
                 threading.Thread(
-                    target=_correct_and_cache,
+                    target=_background_align,
                     args=(cache, source, z, x, y, centre_x, centre_y, rdx, rdy),
                     daemon=True,
                 ).start()
@@ -526,10 +538,10 @@ class TileCache:
 # ///////////////////////////////////////////////////////////////////////////
 
 def _prefetch_job(cache: TileCache, source: TileSource, z: int, x: int, y: int):
-    """Prefetch raw tiles into cache so the next serve-hit can do 3×3 correction.
+    """Prefetch raw tiles into cache so the next serve-hit has warm data.
 
-    Does NOT apply GCJ-02 warping — that happens on-demand in _serve so the
-    warped tile has access to all 8 real neighbours for gap-free edges.
+    Does NOT apply coordinate alignment — that happens on-demand in
+    tile_for_wgs84 so the aligned tile has access to real neighbours.
     """
     n = 1 << z
     neighbours = set()
@@ -635,10 +647,10 @@ class Handler(BaseHTTPRequestHandler):
 
         # 2. Correct if GCJ-02, else passthrough
         if source.crs == "gcj02":
-            data = correct_tile_data(cache, source, z, x, y)
+            data = tile_for_wgs84(cache, source, z, x, y)
             if data is None:
                 return None
-            print(f"  [REQ]  /{z}/{x}/{y}.png  gcj02")
+            print(f"  [REQ]  /{z}/{x}/{y}.png  ok")
             cache.put(key, data)
         else:
             url = source.build_url(x, y, z)
@@ -690,16 +702,16 @@ class ThreadedTileServer(ThreadingMixIn, HTTPServer):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="NIMBY Rails -- GCJ-02 to WGS84 Tile Proxy",
+        description="NIMBY Rails -- WGS84 / GCJ-02 Tile Proxy",
     )
     ap.add_argument("--config", default="tile_sources.json")
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--host", default=None)
     ap.add_argument("--source", default=None)
     ap.add_argument("--cache-size", type=int, default=4096,
-                    help="in-memory tile cache (default 4096)")
+                    help="memory tile cache (default 4096)")
     ap.add_argument("--cache-dir", default=None,
-                    help="persist tile cache to this directory (default: from config)")
+                    help="SQLite cache directory (default: from config)")
     args = ap.parse_args()
 
     if not os.path.exists(args.config):
@@ -719,7 +731,7 @@ def main():
     source = cfg.active_source()
 
     print("=" * 50)
-    print("  NIMBY Rails -- GCJ-02 -> WGS84 Tile Proxy")
+    print("  NIMBY Rails -- WGS84 / GCJ-02 Tile Proxy")
     print("=" * 50)
     print(f"  Source:   {source.name}")
     print(f"  Address:  http://{cfg.host}:{cfg.port}")
