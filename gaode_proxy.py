@@ -110,6 +110,8 @@ class Config:
         srv = raw.get("server", {})
         self.port = srv.get("port", 8080)
         self.host = srv.get("host", "127.0.0.1")
+        raw_cache = srv.get("cache_dir", "")
+        self.cache_dir = os.path.abspath(raw_cache) if raw_cache else None
 
     def active_source(self) -> TileSource:
         return self.sources.get(self.active_name) or next(iter(self.sources.values()))
@@ -339,23 +341,59 @@ def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
 # ///////////////////////////////////////////////////////////////////////////
 
 class TileCache:
-    def __init__(self, maxsize=512, ttl=600):
+    def __init__(self, maxsize=4096, ttl=600, cache_dir=None):
         self._maxsize = maxsize
         self._ttl = ttl
         self._data: dict[str, tuple[float, bytes]] = {}
         self._lock = threading.Lock()
+        self._cache_dir = cache_dir
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+
+    def _disk_path(self, key: str) -> str:
+        # key = "Gaode Road/raw/15/12345/67890" → dirs + "67890.png"
+        return os.path.join(self._cache_dir, f"{key}.png")
+
+    def _from_disk(self, key: str) -> bytes | None:
+        if not self._cache_dir:
+            return None
+        path = self._disk_path(key)
+        try:
+            mtime = os.path.getmtime(path)
+            if time.time() - mtime > self._ttl:
+                os.remove(path)
+                return None
+            with open(path, "rb") as f:
+                return f.read()
+        except (FileNotFoundError, OSError):
+            return None
+
+    def _to_disk(self, key: str, data: bytes):
+        if not self._cache_dir:
+            return
+        path = self._disk_path(key)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        except OSError:
+            pass  # disk cache is best-effort
 
     def get(self, key: str) -> bytes | None:
         entry = self._data.get(key)
-        if entry is None:
-            return None
-        ts, data = entry
-        if time.time() - ts > self._ttl:
+        if entry is not None:
+            ts, data = entry
+            if time.time() - ts <= self._ttl:
+                return data
+            # expired — remove from memory
             with self._lock:
-                # re-check under lock
                 if key in self._data and time.time() - self._data[key][0] > self._ttl:
                     del self._data[key]
-            return None
+
+        # Memory miss — try disk
+        data = self._from_disk(key)
+        if data is not None:
+            self.put(key, data)  # promote back to memory
         return data
 
     def put(self, key: str, data: bytes):
@@ -364,6 +402,8 @@ class TileCache:
                 oldest = min(self._data, key=lambda k: self._data[k][0])
                 del self._data[oldest]
             self._data[key] = (time.time(), data)
+        # Disk write outside the lock (best-effort, non-blocking)
+        self._to_disk(key, data)
 
 
 # ///////////////////////////////////////////////////////////////////////////
@@ -543,6 +583,8 @@ def main():
     ap.add_argument("--source", default=None)
     ap.add_argument("--cache-size", type=int, default=4096,
                     help="in-memory tile cache (default 4096)")
+    ap.add_argument("--cache-dir", default=None,
+                    help="persist tile cache to this directory (default: from config)")
     args = ap.parse_args()
 
     if not os.path.exists(args.config):
@@ -556,6 +598,8 @@ def main():
         cfg.host = args.host
     if args.source:
         cfg.active_name = args.source
+    if args.cache_dir is not None:
+        cfg.cache_dir = os.path.abspath(args.cache_dir)
 
     source = cfg.active_source()
 
@@ -565,14 +609,17 @@ def main():
     print(f"  Source:   {source.name}")
     print(f"  Address:  http://{cfg.host}:{cfg.port}")
     print(f"  Map URL:  http://{cfg.host}:{cfg.port}/{{z}}/{{x}}/{{y}}.png")
-    print(f"  Cache:    {args.cache_size} tiles (in-memory, 10min TTL, LRU)")
+    print(f"  Cache:    {args.cache_size} tiles (memory + disk, 10min TTL, LRU)")
+    if cfg.cache_dir:
+        print(f"  Disk:     {cfg.cache_dir}")
     print(f"  Threads:  multi-threaded + background prefetch")
     print()
     print("  Press Ctrl+C to stop")
     print("=" * 50)
 
     Handler.config_dict["cfg"] = cfg
-    Handler.config_dict["cache"] = TileCache(maxsize=args.cache_size)
+    Handler.config_dict["cache"] = TileCache(maxsize=args.cache_size,
+                                             cache_dir=cfg.cache_dir)
 
     server = ThreadedTileServer((cfg.host, cfg.port), Handler)
     try:
