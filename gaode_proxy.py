@@ -16,6 +16,7 @@ Architecture:
 from __future__ import annotations
 
 import argparse
+import functools
 import io
 import json
 import math
@@ -156,6 +157,7 @@ def _fetch_tile_for_correction(cache, source, z, x, y):
     return _load_rgba(data)
 
 
+@functools.lru_cache(maxsize=16384)
 def _tile_gcj_center(z: int, x: int, y: int):
     """Return (gcj_tx, gcj_ty) — tile-coords of the GCJ-02 point that
     corresponds to the WGS84 centre of tile (z, x, y)."""
@@ -539,8 +541,8 @@ def main():
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--host", default=None)
     ap.add_argument("--source", default=None)
-    ap.add_argument("--cache-size", type=int, default=1024,
-                    help="in-memory tile cache (default 1024)")
+    ap.add_argument("--cache-size", type=int, default=4096,
+                    help="in-memory tile cache (default 4096)")
     args = ap.parse_args()
 
     if not os.path.exists(args.config):
@@ -563,7 +565,7 @@ def main():
     print(f"  Source:   {source.name}")
     print(f"  Address:  http://{cfg.host}:{cfg.port}")
     print(f"  Map URL:  http://{cfg.host}:{cfg.port}/{{z}}/{{x}}/{{y}}.png")
-    print(f"  Cache:    {args.cache_size} tiles (in-memory, 10min TTL)")
+    print(f"  Cache:    {args.cache_size} tiles (in-memory, 10min TTL, LRU)")
     print(f"  Threads:  multi-threaded + background prefetch")
     print()
     print("  Press Ctrl+C to stop")
