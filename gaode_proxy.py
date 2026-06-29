@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import ssl
 import sys
 import threading
 import time
@@ -231,7 +232,16 @@ def correct_tile_data(cache, source, z: int, x: int, y: int,
 #  Fetch with retries
 # ///////////////////////////////////////////////////////////////////////////
 
-def fetch_tile(url: str, headers: dict, retries=2) -> bytes | None:
+# Permissive SSL context to work around OpenSSL 3.x / Python 3.12+
+# "UNEXPECTED_EOF_WHILE_READING" errors from some upstream tile servers.
+_TLS_CONTEXT = ssl.create_default_context()
+try:
+    _TLS_CONTEXT.options |= ssl.OP_IGNORE_UNEXPECTED_EOF  # OpenSSL 3.x
+except AttributeError:
+    pass
+
+
+def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
     req_headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -243,14 +253,16 @@ def fetch_tile(url: str, headers: dict, retries=2) -> bytes | None:
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=req_headers)
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=10, context=_TLS_CONTEXT) as resp:
                 data = resp.read()
                 if len(data) >= 100:
                     return data
-        except Exception:
+        except Exception as e:
             if attempt == retries - 1:
+                err_msg = str(e)[:120]
+                print(f"  [FETCH]  fail (x{retries}): {url[-80:]}  -- {err_msg}")
                 return None
-            time.sleep(0.1 * (attempt + 1))
+            time.sleep(0.3 * (attempt + 1))
     return None
 
 
