@@ -193,33 +193,39 @@ def correct_tile_data(cache, source, z: int, x: int, y: int,
 
     S = TILE_SIZE
 
-    # Stitch a 3×3 grid centered on (x, y).  This guarantees real pixel data
-    # up to S px past every edge of the centre tile — far more than the
-    # ~20 px shift GCJ-02 ever needs at any zoom.
-    stitched = Image.new("RGBA", (S * 3, S * 3), (0, 0, 0, 0))
+    # ---- dynamic grid -------------------------------------------------------
+    # The affine transform samples pixels at most (S-1 + |dx|) from the centre
+    # tile's origin in the stitched canvas.  BILINEAR interpolation needs one
+    # extra pixel beyond that.  Determine how many extra tiles are required.
+    extra = int(math.ceil(max(abs(dx), abs(dy)) / S)) + 1
+    # Keep grid reasonable: at zoom 18 in China |dx| can reach ~845 px,
+    # which needs extra=5  (11 × 11 = 121 tiles).  Cap at 8 just in case.
+    extra = min(extra, 8)
+
+    grid_span = 2 * extra + 1          # tiles per side
+    stitched = Image.new("RGBA", (grid_span * S, grid_span * S), (0, 0, 0, 0))
     loaded_center = False
-    for ny in (-1, 0, 1):
-        for nx in (-1, 0, 1):
+    for ny in range(-extra, extra + 1):
+        for nx in range(-extra, extra + 1):
             img = _fetch_tile_for_correction(cache, source, z, x + nx, y + ny)
             if img is not None:
-                stitched.paste(img, ((nx + 1) * S, (ny + 1) * S))
+                stitched.paste(img, ((nx + extra) * S, (ny + extra) * S))
                 if nx == 0 and ny == 0:
                     loaded_center = True
 
     if not loaded_center:
-        return None  # cannot correct without the centre tile
+        return None
 
-    # Fill any transparent slivers (world-edge tiles with missing neighbours)
-    # with a white background so PNG transparency doesn't show map gaps.
+    # Fill transparent slivers (world-edge tiles with missing neighbours)
+    # with a white background.
     bg = Image.new("RGBA", stitched.size, (255, 255, 255, 255))
     bg.paste(stitched, (0, 0), stitched)
     stitched = bg
 
-    # Affine shift: output (px, py) → stitched (px + dx + S,  py + dy + S)
-    # Centre tile sits at pixel (S, S) in the stitched canvas.
+    # Affine shift: output (px, py) → stitched (px + dx + extra*S, ...)
     shifted = stitched.transform(
         (S, S), Image.AFFINE,
-        (1, 0, dx + S, 0, 1, dy + S),
+        (1, 0, dx + extra * S, 0, 1, dy + extra * S),
         Image.BILINEAR,
     )
 
