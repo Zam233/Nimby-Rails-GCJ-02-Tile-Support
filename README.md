@@ -1,10 +1,12 @@
-# NIMBY Rails — GCJ-02 to WGS84 Tile Proxy
-
-在高德/谷歌中国等 GCJ-02 坐标系地图上使用 NIMBY Rails 时，将星下瓦片实时转换为 WGS84 坐标系的代理服务器。
+NIMBY Rails 1.19版本在高德/谷歌中国等 GCJ-02 坐标系的瓦片来源时会发生位置偏移，本代理将WGS84转换为GCJ-02坐标，并获取对应瓦片放置到游戏上的代理服务器代理服务器。
 
 ## 解决的问题
 
-国内地图服务（高德、百度等）使用 GCJ-02 加密坐标系，而 NIMBY Rails 使用 WGS84 标准坐标系。直接使用国内瓦片服务会导致地图偏移数百米。本代理在中间层实时完成坐标转换，使 NIMBY Rails 可以正确显示国内地图数据。
+国内地图服务使用 GCJ-02 加密坐标系，而 NIMBY Rails 使用 WGS84 标准坐标系。直接使用国内瓦片服务会导致地图偏移数百米。本代理在中间层实时完成坐标转换，使 NIMBY Rails 可以正确显示国内地图数据。
+
+## 游戏版本要求
+
+游戏版本需要**1.19**，该版本原生支持第三方瓦片。
 
 ## 特性
 
@@ -38,14 +40,14 @@ pip install coordtransform Pillow
 
   "sources": [
     {
-      "name": "Gaode Road",
-      "url": "https://webrd{sub}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
-      "subdomains": ["01", "02", "03", "04"],
+      "name": "瓦片名称",
+      "url": "瓦片来源",
+      "subdomains": ["子域名列表1", "子域名列表2"],
       "y_axis": "xyz",
       "crs": "gcj02",
       "max_zoom": 18,
       "headers": {
-        "Referer": "https://www.amap.com/"
+        "Referer": ""
       }
     }
   ],
@@ -146,16 +148,44 @@ NIMBY Rails                  Tile Proxy                    Upstream Tile Server
 4. 计算残差偏移（≤128px），执行仿射变换
 5. 裁回 256×256 输出
 
-## 性能
 
-| 场景 | 网络请求数 | 延迟 | 缓存 |
-|------|-----------|------|------|
-| 冷启动（首次） | 1 张 | <1s | 无 → 启动后台补正 |
-| 冷启动（后台） | 4 张并行 | 1-3s | 写入内存+SQLite |
-| 温请求 | 4 张并行（复用连接） | 0.3-1s | 连接池复用 |
-| 热请求 | 0（全内存） | <1ms | 内存 LRU 命中 |
-| 跨重启 | 0（SQLite） | 2-5ms | SQLite → 内存提权 |
+## 免责声明
+
+本代理是一个本地中转工具，仅用于技术学习和个人游戏用途。
+
+1. **瓦片缓存** — 本软件默认启用本地缓存（SQLite），缓存内容来自上游瓦片服务器。
+   部分地图服务商的服务条款可能禁止或限制缓存其瓦片数据。
+   **使用者有责任**自行查阅所使用的瓦片源的服务条款，并确保使用方式合规。
+
+2. **非官方产品** — 本软件与 NIMBY Rails 开发者、高德、OpenStreetMap、Google 等
+   瓦片服务商均无任何关联。
+
+3. **使用风险** — 本软件按"原样"提供，不提供任何明示或暗示的保证。
+   使用者应自行承担使用本软件的一切风险。
+
+4. **禁用缓存** — 如需禁用本地磁盘缓存，将配置文件中 `server.cache_dir` 设为空字符串，
+   或启动时不传入 `--cache-dir` 参数。内存缓存无法禁用（运行时必要）。
 
 ## 许可
 
-MIT
+MIT License
+
+Copyright (c) 2026
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
