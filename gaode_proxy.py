@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import sqlite3
 import ssl
 import sys
 import threading
@@ -341,43 +342,67 @@ def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
 # ///////////////////////////////////////////////////////////////////////////
 
 class TileCache:
+    """Two-level tile cache: in-memory LRU dict + SQLite on disk.
+
+    SQLite is used for persistence across restarts.  Writes are
+    write-through (memory + DB).  Reads check memory first, then DB.
+    Expired entries are purged from the DB opportunistically.
+    """
+
     def __init__(self, maxsize=4096, ttl=600, cache_dir=None):
         self._maxsize = maxsize
         self._ttl = ttl
         self._data: dict[str, tuple[float, bytes]] = {}
         self._lock = threading.Lock()
-        self._cache_dir = cache_dir
+        self._db: sqlite3.Connection | None = None
+        self._db_lock = threading.Lock()
+        self._db_writes = 0
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
+            db_path = os.path.join(cache_dir, "tiles.db")
+            self._db = sqlite3.connect(db_path, check_same_thread=False)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS tiles ("
+                "  key TEXT PRIMARY KEY,"
+                "  data BLOB NOT NULL,"
+                "  mtime REAL NOT NULL"
+                ")"
+            )
 
-    def _disk_path(self, key: str) -> str:
-        # key = "Gaode Road/raw/15/12345/67890" → dirs + "67890.png"
-        return os.path.join(self._cache_dir, f"{key}.png")
+    # ---- Disk helpers (SQLite) --------------------------------------------
 
-    def _from_disk(self, key: str) -> bytes | None:
-        if not self._cache_dir:
+    def _from_db(self, key: str) -> bytes | None:
+        if not self._db:
             return None
-        path = self._disk_path(key)
-        try:
-            mtime = os.path.getmtime(path)
-            if time.time() - mtime > self._ttl:
-                os.remove(path)
-                return None
-            with open(path, "rb") as f:
-                return f.read()
-        except (FileNotFoundError, OSError):
-            return None
+        cutoff = time.time() - self._ttl
+        with self._db_lock:
+            row = self._db.execute(
+                "SELECT data FROM tiles WHERE key=? AND mtime>?",
+                (key, cutoff),
+            ).fetchone()
+            return row[0] if row else None
 
-    def _to_disk(self, key: str, data: bytes):
-        if not self._cache_dir:
+    def _to_db(self, key: str, data: bytes):
+        if not self._db:
             return
-        path = self._disk_path(key)
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(data)
-        except OSError:
-            pass  # disk cache is best-effort
+        with self._db_lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO tiles (key, data, mtime) VALUES (?, ?, ?)",
+                (key, data, time.time()),
+            )
+            self._db.commit()
+
+            # Opportunistic purge: clean expired rows every ~200 writes
+            self._db_writes += 1
+            if self._db_writes % 200 == 0:
+                self._db.execute(
+                    "DELETE FROM tiles WHERE mtime < ?",
+                    (time.time() - self._ttl * 2,),
+                )
+                self._db.commit()
+
+    # ---- Public interface -------------------------------------------------
 
     def get(self, key: str) -> bytes | None:
         entry = self._data.get(key)
@@ -391,9 +416,10 @@ class TileCache:
                     del self._data[key]
 
         # Memory miss — try disk
-        data = self._from_disk(key)
+        data = self._from_db(key)
         if data is not None:
-            self.put(key, data)  # promote back to memory
+            # promote back to memory (reuse lock + eviction logic in put)
+            self.put(key, data)
         return data
 
     def put(self, key: str, data: bytes):
@@ -402,8 +428,8 @@ class TileCache:
                 oldest = min(self._data, key=lambda k: self._data[k][0])
                 del self._data[oldest]
             self._data[key] = (time.time(), data)
-        # Disk write outside the lock (best-effort, non-blocking)
-        self._to_disk(key, data)
+        # Disk write (best-effort, outside the memory lock)
+        self._to_db(key, data)
 
 
 # ///////////////////////////////////////////////////////////////////////////
@@ -609,9 +635,9 @@ def main():
     print(f"  Source:   {source.name}")
     print(f"  Address:  http://{cfg.host}:{cfg.port}")
     print(f"  Map URL:  http://{cfg.host}:{cfg.port}/{{z}}/{{x}}/{{y}}.png")
-    print(f"  Cache:    {args.cache_size} tiles (memory + disk, 10min TTL, LRU)")
+    print(f"  Cache:    {args.cache_size} tiles (memory + SQLite, 10min TTL, LRU)")
     if cfg.cache_dir:
-        print(f"  Disk:     {cfg.cache_dir}")
+        print(f"  Disk DB:  {os.path.join(cfg.cache_dir, 'tiles.db')}")
     print(f"  Threads:  multi-threaded + background prefetch")
     print()
     print("  Press Ctrl+C to stop")
