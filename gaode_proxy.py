@@ -16,7 +16,6 @@ Architecture:
 from __future__ import annotations
 
 import argparse
-import functools
 import io
 import json
 import math
@@ -119,16 +118,6 @@ class Config:
 #  Affine correction
 # ///////////////////////////////////////////////////////////////////////////
 
-@functools.lru_cache(maxsize=2048)
-def compute_shift(zoom: int, tx: int, ty: int):
-    """Return (dx_px, dy_px). Cached since same tile always has same shift."""
-    wgs_lon, wgs_lat = tile_center_lonlat(zoom, tx, ty)
-    gcj_lon, gcj_lat = wgs84_to_gcj02(wgs_lon, wgs_lat)
-    wgs_x, wgs_y = lonlat_to_tile_float(wgs_lon, wgs_lat, zoom)
-    gcj_x, gcj_y = lonlat_to_tile_float(gcj_lon, gcj_lat, zoom)
-    return (gcj_x - wgs_x) * TILE_SIZE, (gcj_y - wgs_y) * TILE_SIZE
-
-
 def _load_rgba(data: bytes | None) -> Image.Image | None:
     """Decode raw bytes to RGBA Image, or None."""
     if data is None:
@@ -142,93 +131,164 @@ def _load_rgba(data: bytes | None) -> Image.Image | None:
 def _fetch_tile_for_correction(cache, source, z, x, y):
     """Get raw tile data for GCJ-02 correction, return RGBA Image or None.
 
-    Prefers the corrected cache (fast path if already served), then the
-    dedicated raw cache, then fetches from the upstream source.
+    Checks the raw cache first, then the corrected cache (slightly shifted
+    content is fine for neighbour padding), then fetches from upstream.
     """
     n = 1 << z
     if not (0 <= x < n and 0 <= y < n):
         return None
 
-    # 1. Already corrected?  Good enough for neighbour padding (the visual
-    #    difference between raw and corrected at the tile edge is negligible).
+    # 1. Raw cache (fastest, most correct)
+    data = cache.get(f"{source.name}/raw/{z}/{x}/{y}")
+    if data is not None:
+        return _load_rgba(data)
+
+    # 2. Corrected cache (content already shifted, but close enough)
     data = cache.get(f"{source.name}/{z}/{x}/{y}")
     if data is not None:
         return _load_rgba(data)
 
-    # 2. Raw cache
-    raw_key = f"{source.name}/raw/{z}/{x}/{y}"
-    data = cache.get(raw_key)
-    if data is None:
-        url = source.build_url(x, y, z)
-        data = fetch_tile(url, source.headers)
-        if data:
-            cache.put(raw_key, data)
+    # 3. Fetch from upstream
+    url = source.build_url(x, y, z)
+    data = fetch_tile(url, source.headers)
+    if data:
+        cache.put(f"{source.name}/raw/{z}/{x}/{y}", data)
     return _load_rgba(data)
 
 
-def correct_tile_data(cache, source, z: int, x: int, y: int,
-                      dx: float, dy: float) -> bytes | None:
-    """GCJ-02 → WGS84 correction using real neighbor tiles to avoid edge gaps.
+def _tile_gcj_center(z: int, x: int, y: int):
+    """Return (gcj_tx, gcj_ty) — tile-coords of the GCJ-02 point that
+    corresponds to the WGS84 centre of tile (z, x, y)."""
+    wgs_lon, wgs_lat = tile_center_lonlat(z, x, y)
+    gcj_lon, gcj_lat = wgs84_to_gcj02(wgs_lon, wgs_lat)
+    return lonlat_to_tile_float(gcj_lon, gcj_lat, z)
 
-    Old approach (correct_tile_bytes) mirrored the single tile's own edges to
-    fill padding, leaving visible seams between tiles.  This version fetches
-    the 3×3 tile neighbourhood and applies the affine shift on the stitched
-    canvas, so every edge pixel comes from a real source tile.
+
+def _stitch_and_shift(source_tiles: dict, S: int,
+                      extra: int, rdx: float, rdy: float) -> Image.Image:
+    """Stitch source_tiles into a canvas and apply affine shift.
+
+    source_tiles:  {(nx, ny): RGBA Image}
+    extra:         number of extra tiles on each side of centre
+    rdx, rdy:      residual pixel shift
     """
-    if abs(dx) < 0.5 and abs(dy) < 0.5:
-        # No shift needed — return the raw center tile bytes
-        n = 1 << z
-        if 0 <= x < n and 0 <= y < n:
-            data = cache.get(f"{source.name}/{z}/{x}/{y}")
-            if data is None:
-                raw_key = f"{source.name}/raw/{z}/{x}/{y}"
-                data = cache.get(raw_key)
-            if data is None:
-                url = source.build_url(x, y, z)
-                data = fetch_tile(url, source.headers)
-                if data:
-                    cache.put(f"{source.name}/raw/{z}/{x}/{y}", data)
-            return data
-        return None
+    span = 2 * extra + 1
+    canvas = Image.new("RGBA", (span * S, span * S), (0, 0, 0, 0))
+    for (nx, ny), img in source_tiles.items():
+        canvas.paste(img, ((nx + extra) * S, (ny + extra) * S))
 
-    S = TILE_SIZE
+    # White background for world-edge missing tiles
+    bg = Image.new("RGBA", canvas.size, (255, 255, 255, 255))
+    bg.paste(canvas, (0, 0), canvas)
 
-    # ---- dynamic grid -------------------------------------------------------
-    # The affine transform samples pixels at most (S-1 + |dx|) from the centre
-    # tile's origin in the stitched canvas.  BILINEAR interpolation needs one
-    # extra pixel beyond that.  Determine how many extra tiles are required.
-    extra = int(math.ceil(max(abs(dx), abs(dy)) / S)) + 1
-    # Keep grid reasonable: at zoom 18 in China |dx| can reach ~845 px,
-    # which needs extra=5  (11 × 11 = 121 tiles).  Cap at 8 just in case.
-    extra = min(extra, 8)
-
-    grid_span = 2 * extra + 1          # tiles per side
-    stitched = Image.new("RGBA", (grid_span * S, grid_span * S), (0, 0, 0, 0))
-    loaded_center = False
-    for ny in range(-extra, extra + 1):
-        for nx in range(-extra, extra + 1):
-            img = _fetch_tile_for_correction(cache, source, z, x + nx, y + ny)
-            if img is not None:
-                stitched.paste(img, ((nx + extra) * S, (ny + extra) * S))
-                if nx == 0 and ny == 0:
-                    loaded_center = True
-
-    if not loaded_center:
-        return None
-
-    # Fill transparent slivers (world-edge tiles with missing neighbours)
-    # with a white background.
-    bg = Image.new("RGBA", stitched.size, (255, 255, 255, 255))
-    bg.paste(stitched, (0, 0), stitched)
-    stitched = bg
-
-    # Affine shift: output (px, py) → stitched (px + dx + extra*S, ...)
-    shifted = stitched.transform(
+    return bg.transform(
         (S, S), Image.AFFINE,
-        (1, 0, dx + extra * S, 0, 1, dy + extra * S),
+        (1, 0, rdx + extra * S, 0, 1, rdy + extra * S),
         Image.BILINEAR,
     )
 
+
+def _correct_and_cache(cache, source, z: int, x: int, y: int,
+                       center_tx: int, center_ty: int,
+                       rdx: float, rdy: float):
+    """Background job: 3×3 correct tile (z, x, y) → cache the result.
+
+    Called when a cold-start request returned a raw tile and needs the
+    corrected version computed asynchronously.
+    """
+    try:
+        S = TILE_SIZE
+        n = 1 << z
+        tiles: dict[tuple[int, int], Image.Image] = {}
+
+        for ny in (-1, 0, 1):
+            for nx in (-1, 0, 1):
+                tx, ty = center_tx + nx, center_ty + ny
+                if 0 <= tx < n and 0 <= ty < n:
+                    img = _fetch_tile_for_correction(cache, source, z, tx, ty)
+                    if img is not None:
+                        tiles[(nx, ny)] = img
+
+        if (0, 0) not in tiles:
+            return
+
+        shifted = _stitch_and_shift(tiles, S, 1, rdx, rdy)
+        buf = io.BytesIO()
+        shifted.save(buf, "PNG")
+        cache.put(f"{source.name}/{z}/{x}/{y}", buf.getvalue())
+    except Exception:
+        pass  # background task — best effort
+
+
+def correct_tile_data(cache, source, z: int, x: int, y: int) -> bytes | None:
+    """GCJ-02 → WGS84 correction.
+
+    **Key optimisation**: instead of centering the fetch grid on the
+    requested tile (x, y) and applying a large shift, we first compute
+    the GCJ-02 tile coordinate of the WGS84 tile centre and centre the
+    grid there.  The *residual* shift is at most ±128 px, so a 3×3
+    grid (256 px margin) is always sufficient — no dynamic sizing.
+
+    **Cold-start path**: when the centre GCJ-02 tile is not yet cached,
+    return the raw tile immediately (≪ 1 s) and spawn a background
+    thread to compute + cache the corrected version.  Subsequent
+    requests for the same tile hit the corrected cache.
+    """
+    gcj_tx, gcj_ty = _tile_gcj_center(z, x, y)
+
+    centre_x = int(math.floor(gcj_tx))
+    centre_y = int(math.floor(gcj_ty))
+    rdx = (gcj_tx - centre_x - 0.5) * TILE_SIZE
+    rdy = (gcj_ty - centre_y - 0.5) * TILE_SIZE
+
+    S = TILE_SIZE
+    n = 1 << z
+
+    # ---- Cold-start check ------------------------------------------------
+    raw_key = f"{source.name}/raw/{z}/{centre_x}/{centre_y}"
+    cor_key = f"{source.name}/{z}/{centre_x}/{centre_y}"
+    is_cold = not (cache.get(raw_key) is not None
+                   or cache.get(cor_key) is not None)
+
+    # ---- Parallel fetch of 3×3 grid --------------------------------------
+    tiles: dict[tuple[int, int], Image.Image] = {}
+    lock = threading.Lock()
+
+    def _fetch_one(tx: int, ty: int, nx: int, ny: int):
+        img = _fetch_tile_for_correction(cache, source, z, tx, ty)
+        if img is not None:
+            with lock:
+                tiles[(nx, ny)] = img
+
+    threads = []
+    for ny in (-1, 0, 1):
+        for nx in (-1, 0, 1):
+            tx, ty = centre_x + nx, centre_y + ny
+            t = threading.Thread(target=_fetch_one, args=(tx, ty, nx, ny),
+                                 daemon=True)
+            t.start()
+            threads.append(t)
+    for t in threads:
+        t.join()
+
+    # ---- Cold-start: fast return ------------------------------------------
+    if (0, 0) not in tiles:
+        if is_cold:
+            # Centre tile not cached anywhere — fetch it raw now, correct bg
+            url = source.build_url(centre_x, centre_y, z)
+            raw = fetch_tile(url, source.headers)
+            if raw:
+                cache.put(raw_key, raw)
+                threading.Thread(
+                    target=_correct_and_cache,
+                    args=(cache, source, z, x, y, centre_x, centre_y, rdx, rdy),
+                    daemon=True,
+                ).start()
+                return raw
+        return None
+
+    # ---- Warm path: stitch + shift ---------------------------------------
+    shifted = _stitch_and_shift(tiles, S, 1, rdx, rdy)
     buf = io.BytesIO()
     shifted.save(buf, "PNG")
     return buf.getvalue()
@@ -418,17 +478,10 @@ class Handler(BaseHTTPRequestHandler):
 
         # 2. Correct if GCJ-02, else passthrough
         if source.crs == "gcj02":
-            dx, dy = compute_shift(z, x, y)
-            if abs(dx) >= 0.5 or abs(dy) >= 0.5:
-                data = correct_tile_data(cache, source, z, x, y, dx, dy)
-                print(f"  [REQ]  /{z}/{x}/{y}.png  shift=({dx:.1f},{dy:.1f})px")
-            else:
-                # Negligible shift — fetch single raw tile
-                url = source.build_url(x, y, z)
-                data = fetch_tile(url, source.headers)
-                print(f"  [REQ]  /{z}/{x}/{y}.png  (no shift)")
+            data = correct_tile_data(cache, source, z, x, y)
             if data is None:
                 return None
+            print(f"  [REQ]  /{z}/{x}/{y}.png  gcj02")
             cache.put(key, data)
         else:
             url = source.build_url(x, y, z)
