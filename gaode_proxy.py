@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import http.client
 import io
 import json
 import math
@@ -26,8 +27,7 @@ import ssl
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+from collections import deque
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
@@ -205,14 +205,24 @@ def _correct_and_cache(cache, source, z: int, x: int, y: int,
         S = TILE_SIZE
         n = 1 << z
         tiles: dict[tuple[int, int], Image.Image] = {}
+        lock = threading.Lock()
 
+        def _fetch(nx, ny):
+            tx, ty = center_tx + nx, center_ty + ny
+            if 0 <= tx < n and 0 <= ty < n:
+                img = _fetch_tile_for_correction(cache, source, z, tx, ty)
+                if img is not None:
+                    with lock:
+                        tiles[(nx, ny)] = img
+
+        threads = []
         for ny in (-1, 0, 1):
             for nx in (-1, 0, 1):
-                tx, ty = center_tx + nx, center_ty + ny
-                if 0 <= tx < n and 0 <= ty < n:
-                    img = _fetch_tile_for_correction(cache, source, z, tx, ty)
-                    if img is not None:
-                        tiles[(nx, ny)] = img
+                t = threading.Thread(target=_fetch, args=(nx, ny), daemon=True)
+                t.start()
+                threads.append(t)
+        for t in threads:
+            t.join()
 
         if (0, 0) not in tiles:
             return
@@ -255,7 +265,29 @@ def correct_tile_data(cache, source, z: int, x: int, y: int) -> bytes | None:
     is_cold = not (cache.get(raw_key) is not None
                    or cache.get(cor_key) is not None)
 
-    # ---- Parallel fetch of 3×3 grid --------------------------------------
+    # ---- Select minimum tiles for the residual shift --------------------
+    # The affine transform samples at most 128 px past the centre tile
+    # boundary.  BILINEAR interpolation at the extreme pixel needs one
+    # tile beyond that in the direction of the shift — never opposite.
+    #
+    # Minimum set (4 tiles):
+    #   always: centre (0, 0)
+    #   + right (rdx >= 0)  or  left (rdx < 0)
+    #   + bottom (rdy >= 0) or  top (rdy < 0)
+    #   + diagonal matching the x/y direction
+    _NEED: list[tuple[int, int]] = [(0, 0)]
+    if rdx >= 0:
+        _NEED.append((1, 0))
+        _NEED.append((1, 1) if rdy >= 0 else (1, -1))
+    else:
+        _NEED.append((-1, 0))
+        _NEED.append((-1, 1) if rdy >= 0 else (-1, -1))
+    if rdy >= 0:
+        _NEED.append((0, 1))
+    else:
+        _NEED.append((0, -1))
+
+    # ---- Parallel fetch ------------------------------------------------
     tiles: dict[tuple[int, int], Image.Image] = {}
     lock = threading.Lock()
 
@@ -266,13 +298,12 @@ def correct_tile_data(cache, source, z: int, x: int, y: int) -> bytes | None:
                 tiles[(nx, ny)] = img
 
     threads = []
-    for ny in (-1, 0, 1):
-        for nx in (-1, 0, 1):
-            tx, ty = centre_x + nx, centre_y + ny
-            t = threading.Thread(target=_fetch_one, args=(tx, ty, nx, ny),
-                                 daemon=True)
-            t.start()
-            threads.append(t)
+    for nx, ny in _NEED:
+        tx, ty = centre_x + nx, centre_y + ny
+        t = threading.Thread(target=_fetch_one, args=(tx, ty, nx, ny),
+                             daemon=True)
+        t.start()
+        threads.append(t)
     for t in threads:
         t.join()
 
@@ -300,16 +331,61 @@ def correct_tile_data(cache, source, z: int, x: int, y: int) -> bytes | None:
 
 
 # ///////////////////////////////////////////////////////////////////////////
-#  Fetch with retries
+#  Fetch with retries — connection-pooled HTTPS
 # ///////////////////////////////////////////////////////////////////////////
 
-# Permissive SSL context to work around OpenSSL 3.x / Python 3.12+
-# "UNEXPECTED_EOF_WHILE_READING" errors from some upstream tile servers.
 _TLS_CONTEXT = ssl.create_default_context()
 try:
     _TLS_CONTEXT.options |= ssl.OP_IGNORE_UNEXPECTED_EOF  # OpenSSL 3.x
 except AttributeError:
     pass
+
+
+class _ConnPool:
+    """Per-host FIFO connection pool for HTTPS.
+
+    Reuses TLS connections across tile fetches, avoiding repeated
+    TCP + TLS handshakes.  Connections are returned to the pool on
+    success and discarded on failure.
+    """
+    def __init__(self, max_per_host=4):
+        self._max = max_per_host
+        self._pools: dict[tuple[str, int], deque] = {}
+        self._lock = threading.Lock()
+
+    def _pool(self, host: str, port: int) -> deque:
+        key = (host, port)
+        with self._lock:
+            if key not in self._pools:
+                self._pools[key] = deque()
+            return self._pools[key]
+
+    def acquire(self, host: str, port: int = 443):
+        q = self._pool(host, port)
+        while True:
+            try:
+                conn = q.popleft() if q else None
+            except IndexError:
+                conn = None
+            if conn is None:
+                return http.client.HTTPSConnection(
+                    host, port, timeout=10, context=_TLS_CONTEXT)
+            # Check whether the pooled connection is still alive
+            try:
+                conn.sock  # raises AttributeError/OSError if closed
+                return conn
+            except Exception:
+                continue  # discard and try next
+
+    def release(self, host: str, port: int, conn):
+        q = self._pool(host, port)
+        if len(q) < self._max:
+            q.append(conn)
+        else:
+            conn.close()
+
+
+_CONN_POOL = _ConnPool()
 
 
 def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
@@ -321,14 +397,27 @@ def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
         ),
     }
     req_headers.update(headers)
+
+    parsed = urlparse(url)
+    host = parsed.hostname
+    port = parsed.port or 443
+    path = parsed.path
+    if parsed.query:
+        path += "?" + parsed.query
+
     for attempt in range(retries):
+        conn = _CONN_POOL.acquire(host, port)
         try:
-            req = urllib.request.Request(url, headers=req_headers)
-            with urllib.request.urlopen(req, timeout=10, context=_TLS_CONTEXT) as resp:
-                data = resp.read()
-                if len(data) >= 100:
-                    return data
+            conn.request("GET", path, headers=req_headers)
+            resp = conn.getresponse()
+            data = resp.read()  # must consume fully before reusing conn
+            if len(data) >= 100:
+                _CONN_POOL.release(host, port, conn)
+                return data
+            # Too small — discard (server returned an error tile)
+            conn.close()
         except Exception as e:
+            conn.close()  # discard on error
             if attempt == retries - 1:
                 err_msg = str(e)[:120]
                 print(f"  [FETCH]  fail (x{retries}): {url[-80:]}  -- {err_msg}")
