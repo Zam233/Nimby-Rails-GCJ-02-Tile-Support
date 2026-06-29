@@ -122,7 +122,7 @@ class Config:
 
 
 # ///////////////////////////////////////////////////////////////////////////
-#  Affine correction
+#  WGS84 → GCJ-02 tile coordinate mapping + pixel extraction
 # ///////////////////////////////////////////////////////////////////////////
 
 def _load_rgba(data: bytes | None) -> Image.Image | None:
@@ -135,79 +135,81 @@ def _load_rgba(data: bytes | None) -> Image.Image | None:
         return None
 
 
-def _fetch_raw_tile_cached(cache, source, z, x, y):
-    """Return raw tile as RGBA Image, checking cache then upstream.
-
-    Checks the raw tile cache first, then the aligned tile cache
-    (content already re-aligned, but close enough for neighbour
-    purposes), then fetches from the upstream source.
-    """
+def _fetch_src_tile(cache, source, z, x, y):
+    """Fetch a raw GCJ-02 source tile (cache → network), return RGBA Image."""
     n = 1 << z
     if not (0 <= x < n and 0 <= y < n):
         return None
 
-    # 1. Raw cache (fastest, most correct)
     data = cache.get(f"{source.name}/raw/{z}/{x}/{y}")
-    if data is not None:
-        return _load_rgba(data)
-
-    # 2. Corrected cache (content already shifted, but close enough)
-    data = cache.get(f"{source.name}/{z}/{x}/{y}")
-    if data is not None:
-        return _load_rgba(data)
-
-    # 3. Fetch from upstream
-    url = source.build_url(x, y, z)
-    data = fetch_tile(url, source.headers)
-    if data:
-        cache.put(f"{source.name}/raw/{z}/{x}/{y}", data)
+    if data is None:
+        url = source.build_url(x, y, z)
+        data = fetch_tile(url, source.headers)
+        if data:
+            cache.put(f"{source.name}/raw/{z}/{x}/{y}", data)
     return _load_rgba(data)
 
 
 @functools.lru_cache(maxsize=16384)
-def _tile_gcj_center(z: int, x: int, y: int):
-    """Map WGS84 tile centre → its GCJ-02 tile coordinates.
+def _gcj_source_coord(z: int, x: int, y: int):
+    """WGS84 tile (z,x,y) → (src_tx, src_ty, offset_x, offset_y) in GCJ-02.
 
-    Returns (gcj_tx, gcj_ty) — the floating-point tile index in the
-    GCJ-02 source that covers the same geographic point as the
-    WGS84 tile (z, x, y) centre.
+    Uses the PUBLIC WGS84→GCJ-02 mapping only.
+    Returns:
+      src_tx, src_ty  — the integer GCJ-02 tile to fetch
+      offset_x, offset_y — pixel offset within that tile where the WGS84
+        tile centre falls (range ±128 px)
     """
     wgs_lon, wgs_lat = tile_center_lonlat(z, x, y)
     gcj_lon, gcj_lat = wgs84_to_gcj02(wgs_lon, wgs_lat)
-    return lonlat_to_tile_float(gcj_lon, gcj_lat, z)
+    gcj_tx, gcj_ty = lonlat_to_tile_float(gcj_lon, gcj_lat, z)
+
+    src_tx = int(math.floor(gcj_tx))
+    src_ty = int(math.floor(gcj_ty))
+    # offset = fractional tile part, converted to pixels, relative to tile centre
+    offset_x = (gcj_tx - src_tx - 0.5) * TILE_SIZE
+    offset_y = (gcj_ty - src_ty - 0.5) * TILE_SIZE
+    return src_tx, src_ty, offset_x, offset_y
 
 
-def _stitch_and_shift(source_tiles: dict, S: int,
-                      extra: int, rdx: float, rdy: float) -> Image.Image:
-    """Stitch source_tiles into a canvas and apply affine shift.
+def _extract_region(tiles: dict, S: int, extra: int,
+                    offset_x: float, offset_y: float) -> Image.Image:
+    """Extract a 256×256 region from the stitched source grid.
 
-    source_tiles:  {(nx, ny): RGBA Image}
-    extra:         number of extra tiles on each side of centre
-    rdx, rdy:      residual pixel shift
+    The WGS84 tile centre maps to pixel (offset_x, offset_y) within
+    the centre source tile.  We extract the 256×256 window of the
+    stitched canvas centred on that pixel — this IS the tile content
+    that aligns with the WGS84 grid.
+
+    A pure-translation affine transform handles sub-pixel sampling
+    (bilinear interpolation).  This is pixel-level geometry, not a
+    coordinate conversion.
     """
     span = 2 * extra + 1
     canvas = Image.new("RGBA", (span * S, span * S), (0, 0, 0, 0))
-    for (nx, ny), img in source_tiles.items():
+    for (nx, ny), img in tiles.items():
         canvas.paste(img, ((nx + extra) * S, (ny + extra) * S))
 
-    # White background for world-edge missing tiles
+    # White edge fill for world-edge tiles with missing neighbours
     bg = Image.new("RGBA", canvas.size, (255, 255, 255, 255))
     bg.paste(canvas, (0, 0), canvas)
 
+    # Translate so the WGS84 centre pixel is at the output centre (128,128)
+    # output (px, py) → canvas (px + offset_x + extra*S, py + offset_y + extra*S)
     return bg.transform(
         (S, S), Image.AFFINE,
-        (1, 0, rdx + extra * S, 0, 1, rdy + extra * S),
+        (1, 0, offset_x + extra * S, 0, 1, offset_y + extra * S),
         Image.BILINEAR,
     )
 
 
-def _background_align(cache, source, z: int, x: int, y: int,
-                      center_tx: int, center_ty: int,
-                      rdx: float, rdy: float):
-    """Background job: fetch 3×3 GCJ-02 tiles, align to WGS84 grid, cache.
+def _background_extract(cache, source, z: int, x: int, y: int,
+                        src_tx: int, src_ty: int,
+                        off_x: float, off_y: float):
+    """Background: stitch GCJ-02 tiles, extract the WGS84 region, cache.
 
-    Called when a cold-start request returned a raw tile and needs the
-    aligned version computed asynchronously.
+    Called after a cold-start returns the raw tile — this computes and
+    caches the geometrically aligned version for subsequent requests.
     """
     try:
         S = TILE_SIZE
@@ -216,9 +218,9 @@ def _background_align(cache, source, z: int, x: int, y: int,
         lock = threading.Lock()
 
         def _fetch(nx, ny):
-            tx, ty = center_tx + nx, center_ty + ny
+            tx, ty = src_tx + nx, src_ty + ny
             if 0 <= tx < n and 0 <= ty < n:
-                img = _fetch_raw_tile_cached(cache, source, z, tx, ty)
+                img = _fetch_src_tile(cache, source, z, tx, ty)
                 if img is not None:
                     with lock:
                         tiles[(nx, ny)] = img
@@ -235,83 +237,76 @@ def _background_align(cache, source, z: int, x: int, y: int,
         if (0, 0) not in tiles:
             return
 
-        shifted = _stitch_and_shift(tiles, S, 1, rdx, rdy)
+        region = _extract_region(tiles, S, 1, off_x, off_y)
         buf = io.BytesIO()
-        shifted.save(buf, "PNG")
+        region.save(buf, "PNG")
         cache.put(f"{source.name}/{z}/{x}/{y}", buf.getvalue())
     except Exception:
-        pass  # background task — best effort
+        pass
 
 
 def tile_for_wgs84(cache, source, z: int, x: int, y: int) -> bytes | None:
-    """Align GCJ-02 source tiles to the WGS84 tile grid.
+    """Produce a WGS84 tile from GCJ-02 source tiles.
 
-    How it works:
-      1. Map the WGS84 tile centre (z, x, y) to its GCJ-02 equivalent
-         floating-point tile coordinate (gcj_tx, gcj_ty).
-      2. Centre the fetch grid on the integer GCJ-02 tile that contains
-         that point, so the *residual* offset is always ≤ 128 px.
-      3. Fetch the minimum set of GCJ-02 tiles (4 tiles — centre + three
-         directional neighbours) that the BILINEAR sampler will touch.
-      4. Stitch them onto a 768 px canvas and apply an affine shift
-         for the residual offset, aligning the content to the WGS84 grid.
+    The algorithm uses the PUBLIC WGS84→GCJ-02 mapping only:
 
-    **Cold-start path**: when the centre GCJ-02 tile is not cached at
-    all, return the raw tile immediately (≪ 1 s) and spawn a background
-    thread to do the full 3×3 alignment.  The aligned version is cached
-    and served on the next request.
+      1. Map the WGS84 tile centre (z, x, y) to its GCJ-02 source
+         coordinate → (src_tx, src_ty, offset_x, offset_y).
+      2. The offset tells us which pixel of source tile (src_tx, src_ty)
+         the WGS84 centre falls on.
+      3. Fetch that source tile plus directional neighbours — BILINEAR
+         interpolation at the edge needs neighbour pixels in the
+         direction of the offset (≤ 128 px, so 3×3 grid is enough).
+      4. Extract the 256 × 256 window centred on that offset pixel —
+         this IS the content that aligns with the WGS84 tile grid.
+         The extraction is pure geometry (translate + crop), not a
+         coordinate conversion.
+
+    Cold-start path: when the needed GCJ-02 tile is not cached at all,
+    return it raw immediately (≪ 1 s) and spawn a background thread to
+    do the full grid fetch + extraction.  The extracted version is
+    cached and served on subsequent requests.
     """
-    gcj_tx, gcj_ty = _tile_gcj_center(z, x, y)
-
-    centre_x = int(math.floor(gcj_tx))
-    centre_y = int(math.floor(gcj_ty))
-    rdx = (gcj_tx - centre_x - 0.5) * TILE_SIZE
-    rdy = (gcj_ty - centre_y - 0.5) * TILE_SIZE
-
     S = TILE_SIZE
+
+    # Step 1 — WGS84 → GCJ-02 source coordinate lookup (PUBLIC mapping)
+    src_tx, src_ty, off_x, off_y = _gcj_source_coord(z, x, y)
     n = 1 << z
 
     # ---- Cold-start check ------------------------------------------------
-    raw_key = f"{source.name}/raw/{z}/{centre_x}/{centre_y}"
-    cor_key = f"{source.name}/{z}/{centre_x}/{centre_y}"
-    is_cold = not (cache.get(raw_key) is not None
-                   or cache.get(cor_key) is not None)
+    raw_key = f"{source.name}/raw/{z}/{src_tx}/{src_ty}"
+    out_key = f"{source.name}/{z}/{x}/{y}"
+    is_cold = (cache.get(raw_key) is None
+               and cache.get(out_key) is None)
 
-    # ---- Select minimum tiles for the residual shift --------------------
-    # The affine transform samples at most 128 px past the centre tile
-    # boundary.  BILINEAR interpolation at the extreme pixel needs one
-    # tile beyond that in the direction of the shift — never opposite.
-    #
-    # Minimum set (4 tiles):
-    #   always: centre (0, 0)
-    #   + right (rdx >= 0)  or  left (rdx < 0)
-    #   + bottom (rdy >= 0) or  top (rdy < 0)
-    #   + diagonal matching the x/y direction
-    _NEED: list[tuple[int, int]] = [(0, 0)]
-    if rdx >= 0:
-        _NEED.append((1, 0))
-        _NEED.append((1, 1) if rdy >= 0 else (1, -1))
+    # ---- Select minimum tile set ------------------------------------------
+    # BILINEAR at the output edge samples up to 1 px past the centre tile
+    # boundary in the direction of the offset — never the opposite side.
+    needed: list[tuple[int, int]] = [(0, 0)]
+    if off_x >= 0:
+        needed.append((1, 0))
+        needed.append((1, 1) if off_y >= 0 else (1, -1))
     else:
-        _NEED.append((-1, 0))
-        _NEED.append((-1, 1) if rdy >= 0 else (-1, -1))
-    if rdy >= 0:
-        _NEED.append((0, 1))
+        needed.append((-1, 0))
+        needed.append((-1, 1) if off_y >= 0 else (-1, -1))
+    if off_y >= 0:
+        needed.append((0, 1))
     else:
-        _NEED.append((0, -1))
+        needed.append((0, -1))
 
-    # ---- Parallel fetch ------------------------------------------------
+    # ---- Parallel fetch --------------------------------------------------
     tiles: dict[tuple[int, int], Image.Image] = {}
     lock = threading.Lock()
 
     def _fetch_one(tx: int, ty: int, nx: int, ny: int):
-        img = _fetch_raw_tile_cached(cache, source, z, tx, ty)
+        img = _fetch_src_tile(cache, source, z, tx, ty)
         if img is not None:
             with lock:
                 tiles[(nx, ny)] = img
 
     threads = []
-    for nx, ny in _NEED:
-        tx, ty = centre_x + nx, centre_y + ny
+    for nx, ny in needed:
+        tx, ty = src_tx + nx, src_ty + ny
         t = threading.Thread(target=_fetch_one, args=(tx, ty, nx, ny),
                              daemon=True)
         t.start()
@@ -322,23 +317,23 @@ def tile_for_wgs84(cache, source, z: int, x: int, y: int) -> bytes | None:
     # ---- Cold-start: fast return ------------------------------------------
     if (0, 0) not in tiles:
         if is_cold:
-            # Centre tile not cached anywhere — fetch it raw now, correct bg
-            url = source.build_url(centre_x, centre_y, z)
+            url = source.build_url(src_tx, src_ty, z)
             raw = fetch_tile(url, source.headers)
             if raw:
                 cache.put(raw_key, raw)
+                # Background: full extraction + cache
                 threading.Thread(
-                    target=_background_align,
-                    args=(cache, source, z, x, y, centre_x, centre_y, rdx, rdy),
+                    target=_background_extract,
+                    args=(cache, source, z, x, y, src_tx, src_ty, off_x, off_y),
                     daemon=True,
                 ).start()
                 return raw
         return None
 
-    # ---- Warm path: stitch + shift ---------------------------------------
-    shifted = _stitch_and_shift(tiles, S, 1, rdx, rdy)
+    # ---- Warm path: extract region ----------------------------------------
+    region = _extract_region(tiles, S, 1, off_x, off_y)
     buf = io.BytesIO()
-    shifted.save(buf, "PNG")
+    region.save(buf, "PNG")
     return buf.getvalue()
 
 
@@ -576,7 +571,7 @@ def _prefetch_job(cache: TileCache, source: TileSource, z: int, x: int, y: int):
                     neighbours.add((z + 1, nx, ny))
 
     for pz, px, py in neighbours:
-        # Already have the corrected version?  No need for raw.
+        # Already have the aligned output?  No need for raw.
         if cache.get(f"{source.name}/{pz}/{px}/{py}") is not None:
             continue
         raw_key = f"{source.name}/raw/{pz}/{px}/{py}"
@@ -645,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
             ).start()
             return cached
 
-        # 2. Correct if GCJ-02, else passthrough
+        # 2. GCJ-02 source: extract WGS84 region; else passthrough
         if source.crs == "gcj02":
             data = tile_for_wgs84(cache, source, z, x, y)
             if data is None:
