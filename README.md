@@ -5,7 +5,7 @@ NIMBY Rails GCJ-02 瓦片代理
 
 ## 解决的问题
 
-国内地图服务使用 GCJ-02 加密坐标系，而 NIMBY Rails 使用 WGS84 标准坐标系。直接使用国内瓦片服务会导致地图偏移数百米。本代理在中间层实时完成坐标转换，使 NIMBY Rails 可以正确显示国内地图数据。
+部分地图服务使用 GCJ-02 坐标系，而 NIMBY Rails 使用 WGS84 标准坐标系。直接使用国内瓦片服务会导致地图偏移数百米。本代理在中间层实时完成坐标转换，使 NIMBY Rails 可以正确显示国内地图数据。
 
 ## 游戏版本要求
 
@@ -13,11 +13,10 @@ NIMBY Rails GCJ-02 瓦片代理
 
 ## 特性
 
-- **高精度 GCJ-02 → WGS84 纠偏** — 基于瓦片中心偏移 + 3×3 邻域拼接的仿射变换，消除瓦片间黑色缝隙
 - **智能 4 瓦片拉取** — 根据偏移方向只拉取必要的 4 张邻居瓦片，而非完整 3×3 网格
 - **HTTP 连接池** — 复用 TLS 连接，避免重复握手
 - **冷启动秒回** — 首次请求直接返回原始瓦片（<1s），后台异步计算补正版并缓存
-- **二级缓存** — 内存 LRU（4096 张）+ SQLite 磁盘持久化，重启不丢失
+- **二级缓存** — 内存 LRU（4096 张）+ 可选 SQLite 磁盘持久化，重启不丢失
 - **多线程并发** — 邻居瓦片并行拉取 + 后台预取
 
 ## 依赖
@@ -30,6 +29,7 @@ NIMBY Rails GCJ-02 瓦片代理
 
 ```bash
 pip install coordtransform Pillow
+git clone https://github.com/Zam233/Nimby-Rails-GCJ-02-Tile-Support.git
 ```
 
 ## 配置
@@ -57,7 +57,7 @@ pip install coordtransform Pillow
   "server": {
     "port": 8080,
     "host": "127.0.0.1",
-    "cache_dir": "./tile_cache"
+    "cache_dir": ""
   }
 }
 ```
@@ -80,7 +80,7 @@ pip install coordtransform Pillow
 
 不同瓦片地图服务商有不同的服务条款和使用限制，使用本代理前请务必注意：
 
-1. **缓存限制** — 本代理默认启用本地缓存（内存 + SQLite 磁盘）。部分地图服务商的条款**禁止或限制**缓存其瓦片数据。如需禁用磁盘缓存，将配置文件中 `server.cache_dir` 设为空字符串（`"cache_dir": ""`）。
+1. **缓存限制** — 本代理默认启用本地缓存。部分地图服务商的条款**禁止或限制**缓存其瓦片数据。如需禁用磁盘缓存，将配置文件中 `server.cache_dir` 设为空字符串（`"cache_dir": ""`）。
 2. **使用条款** — 某些服务商仅允许在特定应用或场景下使用其瓦片。请自行查阅你所使用的瓦片源的条款。
 3. **商业使用** — 如将本代理用于商业或生产环境，务必确认所使用的瓦片源允许该用途。
 4. **数据来源** — 瓦片数据来源于你配置的上游服务商，本代理仅做坐标转换和中转，不对数据内容负责。
@@ -139,50 +139,34 @@ NIMBY Rails                  Tile Proxy                    Upstream Tile Server
     │ ◄───────                                                  │
 ```
 
-### 冷启动流程
-
-第一次请求某瓦片时，内存和磁盘均未命中：
-
-1. 立即返回原始 GCJ-02 瓦片（1 次网络请求，<1s）
-2. 后台线程：并行拉取 4 张邻居 → 拼接 → 仿射变换 → 写入内存+SQLite
-3. 下次请求同一瓦片时命中缓存的补正版
-
-### 补正原理
-
-1. 计算 WGS84 瓦片中心点对应的 GCJ-02 坐标 → 得到 GCJ-02 瓦片编号
-2. 以该 GCJ-02 瓦片为中心，拉取 4 张必要邻居
-3. 拼接为 768×768 画布，白色填充缺损区域（世界边缘）
-4. 计算残差偏移（≤128px），执行仿射变换
-5. 裁回 256×256 输出
-
 
 ## 免责声明
 
-本代理是一个本地中转工具，仅用于技术学习和个人游戏用途。
+本代理是一个为Nimby Rails游戏使用的本地中转工具，以适配1.19更新后的自定义瓦片源的功能。
 
-1. **瓦片缓存** — 本软件默认启用本地缓存（SQLite），缓存内容来自上游瓦片服务器。
+1. 本软件默认启用本地缓存，缓存内容来自上游瓦片服务器。
    部分地图服务商的服务条款可能禁止或限制缓存其瓦片数据。
    **使用者有责任**自行查阅所使用的瓦片源的服务条款，并确保使用方式合规。
 
-2. **非官方产品** — 本软件与 NIMBY Rails 开发者及各瓦片服务商均无任何关联。
+2. 本软件与 NIMBY Rails 开发者及各瓦片服务商均无任何关联。
 
-3. **使用风险** — 本软件按"原样"提供，不提供任何明示或暗示的保证。
-   使用者应自行承担使用本软件的一切风险。
-
+3. 本软件按"原样"提供，不提供任何明示或暗示的保证。使用者应自行承担使用本软件的一切风险。
+   
 4. **禁用缓存** — 如需禁用本地磁盘缓存，将配置文件中 `server.cache_dir` 设为空字符串
    （`"cache_dir": ""`）。`--cache-dir` CLI 参数仅用于覆盖配置文件的值，不传则使用配置文件中的设置。
    内存缓存无法禁用（运行时必要）。
 
 ## 许可
 
-GNU General Public License v3 (GPLv3)
+```
+SPDX-License-Identifier: GPL-3.0-or-later
 
-Copyright (c) 2026
+Copyright (c) 2026 Zam
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+(at your option) any later version[reference:14].
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -191,3 +175,6 @@ GNU General Public License for more details.
 
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For the full license text, see the [LICENSE](LICENSE) file in the root of this project.
+```
