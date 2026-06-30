@@ -1,82 +1,16 @@
 {
-  "_comment": "Tile source definitions for gaode_proxy.py",
-  "_docs": "Set 'active_source' to the 'name' of whichever source to use.",
+  "_comment": "Tile source definitions — add your own sources below",
+  "_warning": "Respect the terms of service of each tile source. Some providers prohibit caching, bulk downloading, or commercial use. You are responsible for ensuring your usage is compliant.",
 
-  "active_source": "Gaode Road",
+  "active_source": "",
 
-  "sources": [
-    {
-      "name": "Gaode Road",
-      "url": "https://webrd{sub}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
-      "subdomains": ["01", "02", "03", "04"],
-      "y_axis": "xyz",
-      "crs": "gcj02",
-      "max_zoom": 18,
-      "headers": {
-        "Referer": "https://www.amap.com/"
-      }
-    },
-    {
-      "name": "Gaode Road v2",
-      "url": "https://webrd{sub}.is.autonavi.com/appmaptile?x={x}&y={y}&z={z}&lang=zh_cn&size=1&scale=1&style=8",
-      "subdomains": ["01", "02", "03", "04"],
-      "y_axis": "xyz",
-      "crs": "gcj02",
-      "max_zoom": 18,
-      "headers": {
-        "Referer": "https://www.amap.com/"
-      }
-    },
-    {
-      "name": "Gaode Road XYZ",
-      "url": "https://webrd{sub}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
-      "subdomains": ["01", "02", "03", "04"],
-      "y_axis": "xyz",
-      "crs": "gcj02",
-      "max_zoom": 18,
-      "headers": {
-        "Referer": "https://www.amap.com/"
-      }
-    },
-    {
-      "name": "Gaode Satellite",
-      "url": "https://webst{sub}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
-      "subdomains": ["01", "02", "03", "04"],
-      "y_axis": "xyz",
-      "crs": "gcj02",
-      "max_zoom": 18,
-      "headers": {
-        "Referer": "https://www.amap.com/"
-      }
-    },
-    {
-      "name": "OpenStreetMap",
-      "url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-      "subdomains": [],
-      "y_axis": "xyz",
-      "crs": "wgs84",
-      "max_zoom": 19,
-      "headers": {}
-    },
-    {
-      "name": "Google Maps",
-      "url": "https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}",
-      "subdomains": [],
-      "y_axis": "xyz",
-      "crs": "wgs84",
-      "max_zoom": 20,
-      "headers": {
-        "Referer": "https://www.google.com/"
-      }
-    }
-  ],
+  "sources": [],
 
   "server": {
     "port": 8080,
     "host": "127.0.0.1",
     "cache_dir": "./tile_cache",
     "mesh_size": 8,
-    "fallback": true,
-    "fallback_source": "OpenStreetMap"
+    "fallback": false
   }
 }

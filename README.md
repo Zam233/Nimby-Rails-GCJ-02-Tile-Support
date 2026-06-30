@@ -1,4 +1,7 @@
-NIMBY Rails 1.19版本在高德/谷歌中国等 GCJ-02 坐标系的瓦片来源时会发生位置偏移，本代理将WGS84转换为GCJ-02坐标，并获取对应瓦片放置到游戏上的代理服务器。
+NIMBY Rails GCJ-02 瓦片代理
+=============================
+
+本代理将 WGS84 坐标转换为 GCJ-02 坐标，使 NIMBY Rails 能够正确显示使用 GCJ-02 坐标系的地图瓦片。
 
 ## 解决的问题
 
@@ -16,7 +19,6 @@ NIMBY Rails 1.19版本在高德/谷歌中国等 GCJ-02 坐标系的瓦片来源�
 - **冷启动秒回** — 首次请求直接返回原始瓦片（<1s），后台异步计算补正版并缓存
 - **二级缓存** — 内存 LRU（4096 张）+ SQLite 磁盘持久化，重启不丢失
 - **多线程并发** — 邻居瓦片并行拉取 + 后台预取
-- **多数据源** — 支持高德、OpenStreetMap、Google Maps 等
 
 ## 依赖
 
@@ -36,12 +38,12 @@ pip install coordtransform Pillow
 
 ```json
 {
-  "active_source": "Gaode Road",
+  "active_source": "你的数据源名称",
 
   "sources": [
     {
       "name": "瓦片名称",
-      "url": "瓦片来源",
+      "url": "瓦片来源 URL",
       "subdomains": ["子域名列表1", "子域名列表2"],
       "y_axis": "xyz",
       "crs": "gcj02",
@@ -72,17 +74,22 @@ pip install coordtransform Pillow
 | `sources[].max_zoom` | 最大缩放级别 |
 | `server.cache_dir` | 磁盘缓存目录（SQLite），设为空字符串则不启用 |
 
-### 内置数据源
+**注意：** 本仓库不附带任何预设数据源。你需要自行添加瓦片数据源。使用前请查阅瓦片服务商的**服务条款**，确保你的使用方式（包括缓存行为）符合其规定。
 
-- **Gaode Road** / **Gaode Road v2** — 高德路网图
-- **Gaode Satellite** — 高德卫星图
-- **OpenStreetMap** — OSM 标准地图（WGS84，直通）
-- **Google Maps** — Google 地图（WGS84，直通）
+## 数据源合规提醒
+
+不同瓦片地图服务商有不同的服务条款和使用限制，使用本代理前请务必注意：
+
+1. **缓存限制** — 本代理默认启用本地缓存（内存 + SQLite 磁盘）。部分地图服务商的条款**禁止或限制**缓存其瓦片数据。如需禁用磁盘缓存，将配置文件中 `server.cache_dir` 设为空字符串（`"cache_dir": ""`）。
+2. **使用条款** — 某些服务商仅允许在特定应用或场景下使用其瓦片。请自行查阅你所使用的瓦片源的条款。
+3. **商业使用** — 如将本代理用于商业或生产环境，务必确认所使用的瓦片源允许该用途。
+4. **数据来源** — 瓦片数据来源于你配置的上游服务商，本代理仅做坐标转换和中转，不对数据内容负责。
+5. **自行配置** — 本代理不预设任何瓦片数据源，你需要自行添加。
 
 ## 使用
 
 ```bash
-python gaode_proxy.py [--config tile_sources.json] [--port 8080] [--cache-size 4096] [--cache-dir ./tile_cache]
+python tile_proxy.py [--config tile_sources.json] [--port 8080] [--cache-size 4096] [--cache-dir ./tile_cache]
 ```
 
 启动后，NIMBY Rails 中的地图 URL 填写：
@@ -157,8 +164,7 @@ NIMBY Rails                  Tile Proxy                    Upstream Tile Server
    部分地图服务商的服务条款可能禁止或限制缓存其瓦片数据。
    **使用者有责任**自行查阅所使用的瓦片源的服务条款，并确保使用方式合规。
 
-2. **非官方产品** — 本软件与 NIMBY Rails 开发者、高德、OpenStreetMap、Google 等
-   瓦片服务商均无任何关联。
+2. **非官方产品** — 本软件与 NIMBY Rails 开发者及各瓦片服务商均无任何关联。
 
 3. **使用风险** — 本软件按"原样"提供，不提供任何明示或暗示的保证。
    使用者应自行承担使用本软件的一切风险。
