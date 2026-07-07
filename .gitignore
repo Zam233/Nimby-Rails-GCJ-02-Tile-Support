@@ -1,2 +1,5 @@
 # Tile cache (SQLite database generated at runtime)
 tile_cache/
+
+# Python cache
+__pycache__/

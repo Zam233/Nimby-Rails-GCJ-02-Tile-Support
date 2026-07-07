@@ -47,7 +47,8 @@ import ssl
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
@@ -58,6 +59,19 @@ try:
     from coordTransform import wgs84_to_gcj02 as _wgs_to_gcj
 except ImportError:
     _wgs_to_gcj = None
+
+# ///////////////////////////////////////////////////////////////////////////
+#  Optional HTTP/2 support via httpx
+# ///////////////////////////////////////////////////////////////////////////
+
+try:
+    import httpx
+    _HTTPX_CLIENT: "httpx.Client | None" = httpx.Client(http2=True, timeout=10.0)
+except ImportError:
+    _HTTPX_CLIENT = None
+
+# Global thread-pool executor — initialised in main()
+_TILE_EXECUTOR: "ThreadPoolExecutor | None" = None
 
 # ///////////////////////////////////////////////////////////////////////////
 #  Coordinate conversion
@@ -98,6 +112,26 @@ def clamp_tile(x, y, z):
 
 
 # ///////////////////////////////////////////////////////////////////////////
+#  Image encoding helpers
+# ///////////////////////////////////////////////////////////////////////////
+
+_TILE_FORMAT = "png"  # "png" or "webp"
+
+
+def _encode_tile(img: Image.Image) -> bytes:
+    """Encode a PIL Image to bytes for the output tile.
+
+    Uses fast encoding on the hot path (no PNG optimize pass).
+    """
+    buf = io.BytesIO()
+    if _TILE_FORMAT == "webp":
+        img.save(buf, "WEBP", quality=85, method=0)
+    else:
+        img.save(buf, "PNG", optimize=False)
+    return buf.getvalue()
+
+
+# ///////////////////////////////////////////////////////////////////////////
 #  Tile source
 # ///////////////////////////////////////////////////////////////////////////
 
@@ -133,6 +167,7 @@ class Config:
         self.host = srv.get("host", "127.0.0.1")
         raw_cache = srv.get("cache_dir", "")
         self.cache_dir = os.path.abspath(raw_cache) if raw_cache else None
+        self.cache_size = srv.get("cache_size", 4096)
 
     def active_source(self) -> TileSource:
         return self.sources.get(self.active_name) or next(iter(self.sources.values()))
@@ -213,11 +248,13 @@ def _extract_region(tiles: dict, S: int, extra: int,
 
     # Translate so the WGS84 centre pixel is at the output centre (128,128)
     # output (px, py) → canvas (px + offset_x + extra*S, py + offset_y + extra*S)
-    return bg.transform(
+    result = bg.transform(
         (S, S), Image.AFFINE,
         (1, 0, offset_x + extra * S, 0, 1, offset_y + extra * S),
         Image.BILINEAR,
     )
+    # Fully opaque after white-bg composite — drop alpha for ~25 % smaller PNG
+    return result.convert("RGB")
 
 
 def _background_extract(cache, source, z: int, x: int, y: int,
@@ -242,22 +279,18 @@ def _background_extract(cache, source, z: int, x: int, y: int,
                     with lock:
                         tiles[(nx, ny)] = img
 
-        threads = []
+        futures = []
         for ny in (-1, 0, 1):
             for nx in (-1, 0, 1):
-                t = threading.Thread(target=_fetch, args=(nx, ny), daemon=True)
-                t.start()
-                threads.append(t)
-        for t in threads:
-            t.join()
+                futures.append(_TILE_EXECUTOR.submit(_fetch, nx, ny))
+        for f in futures:
+            f.result()
 
         if (0, 0) not in tiles:
             return
 
         region = _extract_region(tiles, S, 1, off_x, off_y)
-        buf = io.BytesIO()
-        region.save(buf, "PNG")
-        cache.put(f"{source.name}/{z}/{x}/{y}", buf.getvalue())
+        cache.put(f"{source.name}/{z}/{x}/{y}", _encode_tile(region))
     except Exception:
         pass
 
@@ -321,15 +354,12 @@ def tile_for_wgs84(cache, source, z: int, x: int, y: int) -> bytes | None:
             with lock:
                 tiles[(nx, ny)] = img
 
-    threads = []
+    futures = []
     for nx, ny in needed:
         tx, ty = src_tx + nx, src_ty + ny
-        t = threading.Thread(target=_fetch_one, args=(tx, ty, nx, ny),
-                             daemon=True)
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
+        futures.append(_TILE_EXECUTOR.submit(_fetch_one, tx, ty, nx, ny))
+    for f in futures:
+        f.result()
 
     # ---- Cold-start: fast return ------------------------------------------
     if (0, 0) not in tiles:
@@ -339,19 +369,16 @@ def tile_for_wgs84(cache, source, z: int, x: int, y: int) -> bytes | None:
             if raw:
                 cache.put(raw_key, raw)
                 # Background: full extraction + cache
-                threading.Thread(
-                    target=_background_extract,
-                    args=(cache, source, z, x, y, src_tx, src_ty, off_x, off_y),
-                    daemon=True,
-                ).start()
+                _TILE_EXECUTOR.submit(
+                    _background_extract,
+                    cache, source, z, x, y, src_tx, src_ty, off_x, off_y,
+                )
                 return raw
         return None
 
     # ---- Warm path: extract region ----------------------------------------
     region = _extract_region(tiles, S, 1, off_x, off_y)
-    buf = io.BytesIO()
-    region.save(buf, "PNG")
-    return buf.getvalue()
+    return _encode_tile(region)
 
 
 # ///////////////////////////////////////////////////////////////////////////
@@ -372,7 +399,7 @@ class _ConnPool:
     TCP + TLS handshakes.  Connections are returned to the pool on
     success and discarded on failure.
     """
-    def __init__(self, max_per_host=4):
+    def __init__(self, max_per_host=8):
         self._max = max_per_host
         self._pools: dict[tuple[str, int], deque] = {}
         self._lock = threading.Lock()
@@ -412,16 +439,37 @@ class _ConnPool:
 _CONN_POOL = _ConnPool()
 
 
-def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
-    req_headers = {
+def _fetch_headers(headers: dict) -> dict:
+    req = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
         ),
     }
-    req_headers.update(headers)
+    req.update(headers)
+    return req
 
+
+def _fetch_httpx(url: str, req_headers: dict, retries: int) -> bytes | None:
+    """HTTP/2 fetch via httpx single multiplexed connection."""
+    for attempt in range(retries):
+        try:
+            resp = _HTTPX_CLIENT.get(url, headers=req_headers, follow_redirects=True)
+            data = resp.content
+            if len(data) >= 100:
+                return data
+        except Exception as e:
+            if attempt == retries - 1:
+                err_msg = str(e)[:120]
+                print(f"  [FETCH]  fail (x{retries}): {url[-80:]}  -- {err_msg}")
+                return None
+            time.sleep(0.3 * (attempt + 1))
+    return None
+
+
+def _fetch_httpclient(url: str, req_headers: dict, retries: int) -> bytes | None:
+    """HTTP/1.1 fetch via connection-pooled http.client."""
     parsed = urlparse(url)
     host = parsed.hostname
     port = parsed.port or 443
@@ -434,20 +482,27 @@ def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
         try:
             conn.request("GET", path, headers=req_headers)
             resp = conn.getresponse()
-            data = resp.read()  # must consume fully before reusing conn
+            data = resp.read()
             if len(data) >= 100:
                 _CONN_POOL.release(host, port, conn)
                 return data
-            # Too small — discard (server returned an error tile)
             conn.close()
         except Exception as e:
-            conn.close()  # discard on error
+            conn.close()
             if attempt == retries - 1:
                 err_msg = str(e)[:120]
                 print(f"  [FETCH]  fail (x{retries}): {url[-80:]}  -- {err_msg}")
                 return None
             time.sleep(0.3 * (attempt + 1))
     return None
+
+
+def fetch_tile(url: str, headers: dict, retries=3) -> bytes | None:
+    """Fetch a tile, preferring HTTP/2 via httpx when available."""
+    req_headers = _fetch_headers(headers)
+    if _HTTPX_CLIENT is not None:
+        return _fetch_httpx(url, req_headers, retries)
+    return _fetch_httpclient(url, req_headers, retries)
 
 
 # ///////////////////////////////////////////////////////////////////////////
@@ -459,22 +514,35 @@ class TileCache:
 
     SQLite is used for persistence across restarts.  Writes are
     write-through (memory + DB).  Reads check memory first, then DB.
-    Expired entries are purged from the DB opportunistically.
+
+    Parameters:
+      maxsize    — max in-memory entries (LRU eviction)
+      mem_ttl    — seconds before an in-memory entry is considered stale
+                  (0 = infinite)
+      disk_ttl   — seconds before a SQLite entry is eligible for purge
+                  (0 = infinite / persistent)
+      cache_dir  — SQLite database directory (None = no disk cache)
     """
 
-    def __init__(self, maxsize=4096, ttl=600, cache_dir=None):
+    def __init__(self, maxsize=4096, mem_ttl=600, disk_ttl=0, cache_dir=None):
         self._maxsize = maxsize
-        self._ttl = ttl
-        self._data: dict[str, tuple[float, bytes]] = {}
+        self._mem_ttl = mem_ttl
+        self._disk_ttl = disk_ttl
+        self._data: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
         self._lock = threading.Lock()
         self._db: sqlite3.Connection | None = None
         self._db_lock = threading.Lock()
         self._db_writes = 0
+        self._db_batch: list[tuple[str, bytes, float]] = []
+        self._db_last_commit = 0.0
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
             db_path = os.path.join(cache_dir, "tiles.db")
             self._db = sqlite3.connect(db_path, check_same_thread=False)
             self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.execute("PRAGMA cache_size=-8000")
+            self._db.execute("PRAGMA mmap_size=268435456")
             self._db.execute(
                 "CREATE TABLE IF NOT EXISTS tiles ("
                 "  key TEXT PRIMARY KEY,"
@@ -488,32 +556,48 @@ class TileCache:
     def _from_db(self, key: str) -> bytes | None:
         if not self._db:
             return None
-        cutoff = time.time() - self._ttl
         with self._db_lock:
-            row = self._db.execute(
-                "SELECT data FROM tiles WHERE key=? AND mtime>?",
-                (key, cutoff),
-            ).fetchone()
+            if self._disk_ttl > 0:
+                cutoff = time.time() - self._disk_ttl
+                row = self._db.execute(
+                    "SELECT data FROM tiles WHERE key=? AND mtime>?",
+                    (key, cutoff),
+                ).fetchone()
+            else:
+                row = self._db.execute(
+                    "SELECT data FROM tiles WHERE key=?",
+                    (key,),
+                ).fetchone()
             return row[0] if row else None
 
     def _to_db(self, key: str, data: bytes):
         if not self._db:
             return
+        now = time.time()
         with self._db_lock:
-            self._db.execute(
-                "INSERT OR REPLACE INTO tiles (key, data, mtime) VALUES (?, ?, ?)",
-                (key, data, time.time()),
-            )
-            self._db.commit()
-
-            # Opportunistic purge: clean expired rows every ~200 writes
+            self._db_batch.append((key, data, now))
             self._db_writes += 1
-            if self._db_writes % 200 == 0:
-                self._db.execute(
-                    "DELETE FROM tiles WHERE mtime < ?",
-                    (time.time() - self._ttl * 2,),
-                )
-                self._db.commit()
+            # Flush every 20 writes or after 500ms since last flush
+            if (self._db_writes % 20 == 0
+                    or now - self._db_last_commit > 0.5):
+                self._flush_db()
+
+    def _flush_db(self):
+        if not self._db_batch:
+            return
+        self._db.executemany(
+            "INSERT OR REPLACE INTO tiles (key, data, mtime) VALUES (?, ?, ?)",
+            self._db_batch,
+        )
+        # Opportunistic purge — only when disk_ttl is finite
+        if self._disk_ttl > 0:
+            self._db.execute(
+                "DELETE FROM tiles WHERE mtime < ?",
+                (time.time() - self._disk_ttl * 2,),
+            )
+        self._db.commit()
+        self._db_batch.clear()
+        self._db_last_commit = time.time()
 
     # ---- Public interface -------------------------------------------------
 
@@ -521,11 +605,12 @@ class TileCache:
         entry = self._data.get(key)
         if entry is not None:
             ts, data = entry
-            if time.time() - ts <= self._ttl:
+            if self._mem_ttl == 0 or time.time() - ts <= self._mem_ttl:
+                self._data.move_to_end(key)  # LRU promotion
                 return data
             # expired — remove from memory
             with self._lock:
-                if key in self._data and time.time() - self._data[key][0] > self._ttl:
+                if key in self._data and time.time() - self._data[key][0] > self._mem_ttl:
                     del self._data[key]
 
         # Memory miss — try disk
@@ -538,9 +623,9 @@ class TileCache:
     def put(self, key: str, data: bytes):
         with self._lock:
             if len(self._data) >= self._maxsize:
-                oldest = min(self._data, key=lambda k: self._data[k][0])
-                del self._data[oldest]
+                self._data.popitem(last=False)  # O(1) evict oldest
             self._data[key] = (time.time(), data)
+            self._data.move_to_end(key)
         # Disk write (best-effort, outside the memory lock)
         self._to_db(key, data)
 
@@ -602,6 +687,28 @@ def _prefetch_job(cache: TileCache, source: TileSource, z: int, x: int, y: int):
 
 
 # ///////////////////////////////////////////////////////////////////////////
+#  Prefetch deduplication
+# ///////////////////////////////////////////////////////////////////////////
+
+_prefetch_inflight: dict[tuple, float] = {}
+_prefetch_inflight_lock = threading.Lock()
+
+
+def _dedup_prefetch(cache: TileCache, source: TileSource, z: int, x: int, y: int):
+    """Submit a prefetch job, but skip if one is already in-flight for the same tile."""
+    key = (source.name, z, x, y)
+    with _prefetch_inflight_lock:
+        if key in _prefetch_inflight:
+            return  # already queued
+        _prefetch_inflight[key] = time.time()
+    try:
+        _prefetch_job(cache, source, z, x, y)
+    finally:
+        with _prefetch_inflight_lock:
+            _prefetch_inflight.pop(key, None)
+
+
+# ///////////////////////////////////////////////////////////////////////////
 #  HTTP handler
 # ///////////////////////////////////////////////////////////////////////////
 
@@ -633,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = self._serve(z, x, y)
             if data:
-                self._resp(200, data, "image/png")
+                self._resp(200, data, f"image/{_TILE_FORMAT}")
             else:
                 self._text(502, b"Upstream fail")
         except Exception as e:
@@ -651,10 +758,7 @@ class Handler(BaseHTTPRequestHandler):
         # 1. Try cache
         cached = cache.get(key)
         if cached is not None:
-            threading.Thread(
-                target=_prefetch_job, args=(cache, source, z, x, y),
-                daemon=True,
-            ).start()
+            _TILE_EXECUTOR.submit(_dedup_prefetch, cache, source, z, x, y)
             return cached
 
         # 2. GCJ-02 source: extract WGS84 region; else passthrough
@@ -673,10 +777,7 @@ class Handler(BaseHTTPRequestHandler):
             cache.put(key, data)
 
         # 3. Background prefetch
-        threading.Thread(
-            target=_prefetch_job, args=(cache, source, z, x, y),
-            daemon=True,
-        ).start()
+        _TILE_EXECUTOR.submit(_dedup_prefetch, cache, source, z, x, y)
 
         return data
 
@@ -691,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "public, max-age=600")
         self.end_headers()
         self.wfile.write(body)
 
@@ -720,10 +821,16 @@ def main():
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--host", default=None)
     ap.add_argument("--source", default=None)
-    ap.add_argument("--cache-size", type=int, default=4096,
-                    help="memory tile cache (default 4096)")
+    ap.add_argument("--cache-size", type=int, default=None,
+                    help="memory tile cache entries (default: from config, or 4096)")
     ap.add_argument("--cache-dir", default=None,
                     help="SQLite cache directory (default: from config)")
+    ap.add_argument("--workers", type=int, default=16,
+                    help="thread pool workers for tile fetching (default 16)")
+    ap.add_argument("--format", choices=("png", "webp"), default="png",
+                    help="output tile format (default png)")
+    ap.add_argument("--http2", action=argparse.BooleanOptionalAction, default=True,
+                    help="enable HTTP/2 via httpx (default: enabled if httpx is installed)")
     args = ap.parse_args()
 
     if not os.path.exists(args.config):
@@ -742,23 +849,42 @@ def main():
 
     source = cfg.active_source()
 
+    # Resolve cache size: CLI arg wins, then config file, then default
+    cache_size = args.cache_size if args.cache_size is not None else cfg.cache_size
+
+    # Apply global settings
+    global _TILE_EXECUTOR, _TILE_FORMAT, _HTTPX_CLIENT
+    _TILE_EXECUTOR = ThreadPoolExecutor(max_workers=args.workers)
+    _TILE_FORMAT = args.format
+
+    # Disable httpx if the user explicitly opts out
+    if not args.http2 and _HTTPX_CLIENT is not None:
+        _HTTPX_CLIENT.close()
+        _HTTPX_CLIENT = None
+
     print("=" * 50)
     print("  NIMBY Rails -- WGS84 / GCJ-02 Tile Proxy")
     print("=" * 50)
     print(f"  Source:   {source.name}")
     print(f"  Address:  http://{cfg.host}:{cfg.port}")
     print(f"  Map URL:  http://{cfg.host}:{cfg.port}/{{z}}/{{x}}/{{y}}.png")
-    print(f"  Cache:    {args.cache_size} tiles (memory + SQLite, 10min TTL, LRU)")
+    print(f"  Cache:    {cache_size} tiles (memory LRU + persistent SQLite)")
     if cfg.cache_dir:
-        print(f"  Disk DB:  {os.path.join(cfg.cache_dir, 'tiles.db')}")
-    print(f"  Threads:  multi-threaded + background prefetch")
+        print(f"  Disk DB:  {os.path.join(cfg.cache_dir, 'tiles.db')}  (persistent, no expiry)")
+    print(f"  Workers:  {args.workers} threads")
+    print(f"  Format:   {_TILE_FORMAT}")
+    print(f"  HTTP/2:   {'yes' if _HTTPX_CLIENT is not None else 'no'}")
     print()
     print("  Press Ctrl+C to stop")
     print("=" * 50)
 
     Handler.config_dict["cfg"] = cfg
-    Handler.config_dict["cache"] = TileCache(maxsize=args.cache_size,
-                                             cache_dir=cfg.cache_dir)
+    Handler.config_dict["cache"] = TileCache(
+        maxsize=cache_size,
+        mem_ttl=600,
+        disk_ttl=0,
+        cache_dir=cfg.cache_dir,
+    )
 
     server = ThreadedTileServer((cfg.host, cfg.port), Handler)
     try:
@@ -766,6 +892,14 @@ def main():
     except KeyboardInterrupt:
         print("\nShutting down ...")
         server.shutdown()
+    finally:
+        # Flush any pending SQLite writes
+        cache_obj = Handler.config_dict.get("cache")
+        if cache_obj and hasattr(cache_obj, "_flush_db"):
+            cache_obj._flush_db()
+        _TILE_EXECUTOR.shutdown(wait=True)
+        if _HTTPX_CLIENT is not None:
+            _HTTPX_CLIENT.close()
 
 
 if __name__ == "__main__":
